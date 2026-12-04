@@ -1015,9 +1015,9 @@
    系統版本資訊 —— 每次更新模板時，請同步修改這裡的版本號與日期/更新內容
    ====================================================================== */
 const SYSTEM_VERSION = {
-  version: 'v5.0',
+  version: 'v5.1',
   date: '2026-11-06',
-  notes: '新增品牌 BeginS（鄭瑄茉）：產品查詢 6 支商品、AI 自動回答、語音教案、使用說明；商品詳情新增臨床試驗結果／商品概念／關鍵字'
+  notes: '修正查詢紀錄（含語音教案）偶爾漏帶使用者姓名：改用頁面內姓名視窗取代瀏覽器 prompt，姓名多層儲存並於輸入後補送排隊紀錄'
 };
 
 /* ======================================================================
@@ -2928,22 +2928,84 @@ function yo23UsageGuide(){
 }
 
 // 背景靜默紀錄函數（自動發送至 Google 表單，記錄內部同仁查詢行為，不影響操作體驗）
-// 取得/設定使用者姓名（第一次使用時詢問，之後記住在本機瀏覽器）
-function getCurrentUser(){
-  let name = '';
-  try { name = localStorage.getItem('tb_user_name') || ''; } catch(e){}
-  if(!name){
-    name = (window.prompt('請輸入您的姓名（僅用於內部查詢紀錄統計，僅需輸入一次）：') || '').trim();
-    if(name){
-      try { localStorage.setItem('tb_user_name', name); } catch(e){}
-    }
-  }
-  return name;
+// 取得/設定使用者姓名
+// 取得順序：記憶體快取 → 網址參數（?user= / ?name=）→ localStorage → sessionStorage → Cookie → window.name
+// 找不到時「不使用 window.prompt」（內嵌預覽、App 內建瀏覽器、被「禁止再顯示對話框」的瀏覽器會直接回傳空值，造成姓名漏傳），
+// 改用頁面內的姓名視窗詢問；詢問期間送出的紀錄先排隊，輸入姓名後一併補送，因此所有入口（含語音教案）都不會漏帶姓名。
+const TB_USER_KEY = 'tb_user_name';
+let __tbUserMem = '';
+let __tbPendingLogs = [];
+let __tbNameModalOpen = false;
+function tbSaveUser(n){
+  n = (n||'').trim();
+  if(!n) return;
+  __tbUserMem = n;
+  try { localStorage.setItem(TB_USER_KEY, n); } catch(e){}
+  try { sessionStorage.setItem(TB_USER_KEY, n); } catch(e){}
+  try { document.cookie = TB_USER_KEY + '=' + encodeURIComponent(n) + '; max-age=31536000; path=/; SameSite=Lax'; } catch(e){}
+  try { if(!window.name) window.name = 'tb_user:' + n; } catch(e){}
+}
+function tbReadUser(){
+  if(__tbUserMem) return __tbUserMem;
+  let n = '';
+  try { const q = new URLSearchParams(location.search); n = (q.get('user') || q.get('name') || '').trim(); } catch(e){}
+  if(!n){ try { n = (localStorage.getItem(TB_USER_KEY) || '').trim(); } catch(e){} }
+  if(!n){ try { n = (sessionStorage.getItem(TB_USER_KEY) || '').trim(); } catch(e){} }
+  if(!n){ try { const m = document.cookie.match(/(?:^|;\s*)tb_user_name=([^;]*)/); if(m) n = decodeURIComponent(m[1]).trim(); } catch(e){} }
+  if(!n){ try { if(window.name && window.name.indexOf('tb_user:') === 0) n = window.name.slice(8).trim(); } catch(e){} }
+  if(n) tbSaveUser(n);   // 在任一儲存空間找到 → 回寫其他儲存空間，之後更穩定
+  return n;
+}
+function getCurrentUser(){ return tbReadUser(); }
+function tbSkippedAsk(){ try { return sessionStorage.getItem('tb_user_skip') === '1'; } catch(e){ return !!window.__tbSkipAsk; } }
+function tbAskName(){
+  if(__tbNameModalOpen) return;
+  __tbNameModalOpen = true;
+  const ov = document.createElement('div');
+  ov.id = 'tbNameOverlay';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(20,30,28,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px;';
+  ov.innerHTML = `
+    <div style="background:var(--surface,#fff);color:var(--ink,#222);border-radius:16px;max-width:380px;width:100%;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,.3);">
+      <div style="font-size:17px;font-weight:700;margin-bottom:6px;">請輸入您的姓名</div>
+      <div style="font-size:13.5px;color:var(--muted,#666);margin-bottom:12px;line-height:1.6;">僅用於內部查詢紀錄統計，只需輸入一次，之後會記住在這台裝置。</div>
+      <input id="tbNameInput" type="text" maxlength="30" placeholder="例如：王小明" style="width:100%;box-sizing:border-box;padding:11px 12px;border:1px solid var(--border,#ccc);border-radius:10px;font-size:16px;background:transparent;color:inherit;">
+      <div style="display:flex;gap:10px;margin-top:14px;justify-content:flex-end;">
+        <button type="button" id="tbNameSkip" style="padding:9px 14px;border-radius:10px;border:1px solid var(--border,#ccc);background:transparent;color:inherit;cursor:pointer;">略過</button>
+        <button type="button" id="tbNameOk" style="padding:9px 18px;border-radius:10px;border:0;background:var(--primary,#2b6cb0);color:#fff;font-weight:600;cursor:pointer;">確認</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  const input = ov.querySelector('#tbNameInput');
+  const finish = (name)=>{
+    ov.remove(); __tbNameModalOpen = false;
+    if(name) tbSaveUser(name);
+    else { try { sessionStorage.setItem('tb_user_skip','1'); } catch(e){ window.__tbSkipAsk = true; } }
+    const queue = __tbPendingLogs; __tbPendingLogs = [];
+    queue.forEach(d=>tbSendLog(d, name || tbReadUser()));   // 補送排隊中的紀錄（含語音教案）
+  };
+  ov.querySelector('#tbNameOk').onclick = ()=>{
+    const v = input.value.trim();
+    if(!v){ input.focus(); input.style.borderColor = '#d33'; return; }
+    finish(v);
+  };
+  ov.querySelector('#tbNameSkip').onclick = ()=>finish('');
+  input.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ e.preventDefault(); ov.querySelector('#tbNameOk').click(); } });
+  setTimeout(()=>{ try { input.focus(); } catch(e){} }, 50);
 }
 
+// 背景靜默紀錄函數（自動發送至 Google 表單，記錄內部同仁查詢行為，不影響操作體驗）
+// 所有入口（產品查詢、AI 商品問答、產品 QA 查詢、語音教案…）都經由這個函式，姓名一律在此統一取得
 function logSearchToGoogleForm(data){
+  const name = tbReadUser();
+  if(!name && !tbSkippedAsk()){
+    __tbPendingLogs.push(data);   // 還沒有姓名：先排隊，等使用者在頁面內視窗輸入後補送
+    tbAskName();
+    return;
+  }
+  tbSendLog(data, name);
+}
+function tbSendLog(data, userName){
   const formUrl = 'https://docs.google.com/forms/d/e/1FAIpQLSfEs3wX3mEmUie95Klyc-TCHf9DBoN0srs3FcF6_BBbc5a_aw/formResponse';
-  const userName = getCurrentUser();
 
   // 第 1 區段：所有送出都共用的欄位（使用者姓名、查詢類別）
   // 「查詢類別」字串須與表單選項完全一致："產品知識庫" / "客服知識庫" / "異議神助手"
@@ -7075,8 +7137,7 @@ function getCurrentPageBrandName(){
 }
 function openReportModal(){
   const overlay = document.getElementById('reportModalOverlay');
-  let name = '';
-  try { name = localStorage.getItem('tb_user_name') || ''; } catch(e){}
+  const name = tbReadUser();
   document.getElementById('reportName').value = name;
   document.getElementById('reportBrand').value = getCurrentPageBrandName();
   document.getElementById('reportIssue').value = '';
@@ -7103,9 +7164,7 @@ function submitProblemReport(){
   }
   errorEl.style.display = 'none';
 
-  if(name){
-    try { localStorage.setItem('tb_user_name', name); } catch(e){}
-  }
+  if(name){ tbSaveUser(name); }
 
   __reportSubmitting = true;
   const btn = document.getElementById('reportSubmitBtn');
